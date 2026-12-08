@@ -27,6 +27,7 @@ use crate::{HleExport, HleModule};
 pub mod mnk;
 pub mod mouse;
 mod playstation;
+mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;

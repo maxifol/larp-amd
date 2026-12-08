@@ -287,6 +287,13 @@ static LEVELS: std::sync::Mutex<Triggers> = std::sync::Mutex::new(Triggers {
     right: [0; 11],
 });
 
+/// Effects decoded from the PlayStation build's native trigger objects.
+/// These are change-driven and persist until the title explicitly sends Off.
+static PS5_HOOKED: std::sync::Mutex<Triggers> = std::sync::Mutex::new(Triggers {
+    left: [0; 11],
+    right: [0; 11],
+});
+
 fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
     *slot
         .lock()
@@ -302,11 +309,22 @@ pub(super) fn triggers() -> Triggers {
         Some("3") => return title_demo_effect(),
         _ => {}
     }
+    let ps5 = lock_triggers(&PS5_HOOKED);
     let built = lock_triggers(&HOOKED);
-    if built != Triggers::default() {
-        return built;
+    let levels = lock_triggers(&LEVELS);
+    let pick = |native: Trigger, xbox: Trigger, level: Trigger| {
+        if native[0] != 0 {
+            native
+        } else if xbox[0] != 0 {
+            xbox
+        } else {
+            level
+        }
+    };
+    Triggers {
+        left: pick(ps5.left, built.left, levels.left),
+        right: pick(ps5.right, built.right, levels.right),
     }
-    lock_triggers(&LEVELS)
 }
 
 /// Resolves the hardware report triggers from the previous sent state and the
@@ -339,16 +357,22 @@ pub(super) fn set_levels(left: f32, right: f32) {
     };
 }
 
-/// Maps a scalar trigger rumble level (`0.0..=1.0`) to DualSense adaptive-trigger
-/// vibration (`0x26`) with dynamic frequency (`28..=80` Hz), or `0x21` rigid wall
-/// when `DARNER_DS_TRIGGER_RUMBLE=wall`.
+/// Maps scalar trigger rumble to adaptive-trigger vibration. The optional
+/// wall mode uses rigid resistance instead of vibration. A zero force must
+/// stay disabled: an all-zones payload with force zero can latch as resistance.
 fn vibration(level: f32) -> Trigger {
-    if level <= 0.0 {
+    if !level.is_finite() || level <= 0.0 {
         return [0u8; 11];
     }
     let clamped = level.clamp(0.0, 1.0);
     let force = (clamped * 7.0).round() as u8;
-    if std::env::var("DARNER_DS_TRIGGER_RUMBLE").as_deref() == Ok("wall") {
+    if force == 0 {
+        return [0u8; 11];
+    }
+    let wall = std::env::var("LARP_DS_TRIGGER_RUMBLE")
+        .or_else(|_| std::env::var("DARNER_DS_TRIGGER_RUMBLE"))
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("wall"));
+    if wall {
         zone_effect(0x21, force, 0)
     } else {
         let freq = (28.0 + clamped * 52.0).round() as u8;
@@ -427,6 +451,11 @@ pub(super) fn install_hook() {
     let Some(base) = crate::runtime::main_image() else {
         return;
     };
+    let size = crate::runtime::image_size(base);
+    if APPLY_SLOT_RVA + std::mem::size_of::<usize>() > size {
+        tracing::debug!("adaptive triggers: pad apply slot is outside this image");
+        return;
+    }
     let slot = (base + APPLY_SLOT_RVA) as *mut usize;
     let original = base + APPLY_RVA;
     // SAFETY: the slot is in the mapped image's read-only data.
@@ -459,7 +488,15 @@ pub(super) fn install_hook() {
             &mut old,
         )
     };
-    ORIGINAL.store(original, std::sync::atomic::Ordering::Release);
+    ORIGINAL.store(original, Ordering::Release);
+    let active = enabled();
+    let log = std::env::var("LARP_PAD_EFFECTS_LOG")
+        .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
+    // SAFETY: this is the mapped title image, and its code is not yet running.
+    unsafe {
+        larp_loader::vehicle_notch::install(base, size, log, active);
+        larp_loader::ps5_rumble::install(base, size, active);
+    }
     tracing::info!("adaptive triggers: forwarding the title's DualSense effects");
 }
 
@@ -479,6 +516,8 @@ unsafe extern "system" fn apply_hook(
     // SAFETY: the slot held this function until [`install_hook`] replaced it.
     let original: unsafe extern "system" fn(*mut std::ffi::c_void, *const std::ffi::c_void) -> u8 =
         unsafe { std::mem::transmute(original) };
+    // The vehicle-notch hook reads the current pad's right-trigger value.
+    larp_loader::vehicle_notch::set_pad(pad as usize);
     // SAFETY: forwarded from the title's call.
     let result = unsafe { original(pad, list) };
     if let Some(base) = crate::runtime::main_image() {
@@ -513,11 +552,12 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX)
     };
     let mut found = empty;
+    // PS5 effects are sent only when changed; retain their last values until
+    // an explicit Off object arrives. Xbox effects remain frame/list scoped.
+    let mut ps5_found = lock_triggers(&PS5_HOOKED);
     for index in 0..count as usize {
         // SAFETY: checked pointer array.
         let object = unsafe { std::ptr::read_unaligned(objects.add(index)) };
-        // The objects are heap allocations; only their vtable and getter
-        // have to be in the title image.
         if object.is_null() {
             continue;
         }
@@ -535,22 +575,44 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
             unsafe { std::mem::transmute(getter) };
         // SAFETY: a method of this object's vtable.
         let ty = unsafe { getter(object) };
-        // SAFETY: the object has a subtype and parameters at these offsets.
-        let subtype = unsafe { std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()) };
-        let params = unsafe {
-            let p = (object as *const u8).add(0x10);
-            [
-                f32::from_bits(std::ptr::read_unaligned(p.cast::<u32>())),
-                f32::from_bits(std::ptr::read_unaligned(p.add(4).cast::<u32>())),
-                f32::from_bits(std::ptr::read_unaligned(p.add(8).cast::<u32>())),
-            ]
+        // Both controller implementations place their target/subtype at +8.
+        let target = unsafe {
+            std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>())
         };
-        // The title's own effect types 0 and 10 are the two trigger
-        // strengths (0x10 is the same level as a byte); type 2 resets one.
-        // The other types are the adaptive effects the PS5 dispatcher names.
+        let values = unsafe {
+            std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 16]>())
+        };
+
+        // PlayStation-native effect objects use targets 2 (L2) and 3 (R2),
+        // with byte parameters decoded by ps5_trigger.
+        if target == 2 || target == 3 {
+            let slot = if target == 2 {
+                &mut ps5_found.left
+            } else {
+                &mut ps5_found.right
+            };
+            if let Some(effect) = super::ps5_trigger::decode(ty, &values) {
+                let bytes = super::ps5_trigger::encode(effect);
+                *slot = if bytes[0] == 0x05 { [0; 11] } else { bytes };
+            }
+            continue;
+        }
+        if target == 4 {
+            // Light-bar effects are intentionally left to the pad's own
+            // color in this trigger-focused port.
+            continue;
+        }
+
+        // Xbox/PC-native effect objects use subtype 0/1 and float parameters.
+        let subtype = target;
+        let params = [
+            f32::from_bits(u32::from_le_bytes(values[0..4].try_into().unwrap())),
+            f32::from_bits(u32::from_le_bytes(values[4..8].try_into().unwrap())),
+            f32::from_bits(u32::from_le_bytes(values[8..12].try_into().unwrap())),
+        ];
         let built = match ty {
             0 => vibration(params[0]),
-            10 => vibration(unsafe { *(object as *const u8).add(0x10) } as f32 / 255.0),
+            10 => vibration(f32::from(values[0]) / 255.0),
             2 => effect_off(),
             _ => effect(ty, params),
         };
@@ -559,13 +621,16 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         }
         if subtype == 0 {
             found.left = built;
-        } else {
+        } else if subtype == 1 {
             found.right = built;
         }
     }
     *HOOKED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+    *PS5_HOOKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = ps5_found;
 }
 
 /// The D-pad hat (low nibble of the first button byte): 0 up, clockwise in
