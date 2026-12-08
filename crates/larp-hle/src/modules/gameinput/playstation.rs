@@ -451,7 +451,9 @@ pub(super) fn install_hook() {
     let Some(base) = crate::runtime::main_image() else {
         return;
     };
-    let size = crate::runtime::image_size(base);
+    // This hook set targets the known 1.0.2.1 image; use its established
+    // RVA bound because this runtime does not expose a mapped-image size API.
+    let size = IMAGE_MAX;
     if APPLY_SLOT_RVA + std::mem::size_of::<usize>() > size {
         tracing::debug!("adaptive triggers: pad apply slot is outside this image");
         return;
@@ -489,7 +491,8 @@ pub(super) fn install_hook() {
         )
     };
     ORIGINAL.store(original, Ordering::Release);
-    let active = enabled();
+    // The PS5-specific vehicle/rumble curves should not affect an Xbox-only session.
+    let active = enabled() && present();
     let log = std::env::var("LARP_PAD_EFFECTS_LOG")
         .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
     // SAFETY: this is the mapped title image, and its code is not yet running.
